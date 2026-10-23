@@ -3,9 +3,9 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -14,31 +14,35 @@ const SERVICE_NAME: &str = "org.freedesktop.impl.portal.desktop.logind.service";
 const PORTAL: &[u8] = include_bytes!("../../data/logind.portal");
 const SERVICE: &str =
     include_str!("../../data/org.freedesktop.impl.portal.desktop.logind.service.in");
-const HELP: &str = "Upstream installer for xdg-desktop-portal-logind.
+const HELP: &str = "Install xdg-desktop-portal-logind and its portal and D-Bus files.
 
-Usage: cargo xtask install --binary PATH [OPTIONS]
+Usage: cargo xtask install [OPTIONS] [-- CARGO_INSTALL_ARGS]
+       Run from the checkout root.
 
-  --binary PATH       Already-built daemon to install (required)
-  --prefix DIR        Final installation prefix (default: /usr/local)
-  --libexecdir DIR    Final binary directory (default: PREFIX/libexec)
-  --datadir DIR       Final data directory (default: PREFIX/share)
+  --binary PATH       Install a prebuilt daemon instead of running cargo install
+  --prefix DIR        Installation prefix (default: /usr/local)
+  --libexecdir DIR    Daemon directory (default: PREFIX/libexec)
+  --datadir DIR       Data directory (default: PREFIX/share)
   -h, --help          Show this help
 
 Environment:
-  DESTDIR             Staging root; unset or empty means no staging. Never
-                      embedded in activation paths.
+  DESTDIR             Installation staging root
+  CARGO               Cargo executable (default: cargo from PATH)
 
-Directory options must be absolute and may not contain '..'. Both --key VALUE
-and --key=VALUE forms are accepted. Relative binary paths use the current
-working directory. Existing files are replaced, not followed as symlinks.
+The daemon is built using cargo install (release by default). Arguments after --
+are passed unchanged to cargo install. They cannot be combined with --binary.
+
+Directory options and DESTDIR must be absolute and contain no '..'.
 
 Examples:
-  cargo xtask install --binary target/release/xdg-desktop-portal-logind --prefix /usr/local
-  DESTDIR=/tmp/staging cargo xtask install --binary target/release/xdg-desktop-portal-logind --prefix /usr";
+  cargo xtask install --prefix \"$HOME/.local\"
+  cargo xtask install --prefix \"$HOME/.local\" -- --debug
+  DESTDIR=/tmp/staging cargo xtask install --binary /path/to/daemon --prefix /usr";
 
 #[derive(Debug)]
 struct Options {
-    binary: PathBuf,
+    binary: Option<PathBuf>,
+    cargo_args: Vec<OsString>,
     libexecdir: PathBuf,
     datadir: PathBuf,
     destdir: Option<PathBuf>,
@@ -83,7 +87,12 @@ fn parse(
     let mut libexecdir = None;
     let mut datadir = None;
     let mut args = args[1..].iter();
+    let mut cargo_args = Vec::new();
     while let Some(arg) = args.next() {
+        if arg == "--" {
+            cargo_args.extend(args.cloned());
+            break;
+        }
         let text = arg.to_str().ok_or("option names must be valid UTF-8")?;
         let (key, inline) = text
             .split_once('=')
@@ -109,7 +118,9 @@ fn parse(
         };
         set_once(slot, value, key)?;
     }
-    let binary = binary.ok_or("--binary is required; installation never builds the daemon")?;
+    if binary.is_some() && !cargo_args.is_empty() {
+        return Err("Cargo install options cannot be combined with --binary".into());
+    }
     let prefix = absolute_directory(prefix.unwrap_or_else(|| "/usr/local".into()), "--prefix")?;
     let libexecdir = absolute_directory(
         libexecdir.unwrap_or_else(|| prefix.join("libexec")),
@@ -123,6 +134,7 @@ fn parse(
         .transpose()?;
     Ok(Some(Options {
         binary,
+        cargo_args,
         libexecdir,
         datadir,
         destdir,
@@ -193,6 +205,53 @@ fn plan(options: &Options) -> Result<Plan, String> {
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+struct TemporaryDirectory(PathBuf);
+
+impl TemporaryDirectory {
+    fn new() -> io::Result<Self> {
+        loop {
+            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "logind-cargo-install-{}-{serial}",
+                std::process::id()
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for TemporaryDirectory {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).expect("failed to remove temporary directory");
+    }
+}
+
+fn prepare(cargo_args: &[OsString]) -> Result<TemporaryDirectory, Box<dyn std::error::Error>> {
+    let root = TemporaryDirectory::new()?;
+    let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args([
+            "install",
+            "--path",
+            ".",
+            "--bin",
+            BINARY_NAME,
+            "--no-track",
+            "--root",
+        ])
+        .arg(&root.0)
+        .args(cargo_args)
+        .status()
+        .map_err(|error| format!("cannot start Cargo install: {error}"))?;
+    if !status.success() {
+        return Err(format!("Cargo preparation failed ({status}); nothing was installed").into());
+    }
+    Ok(root)
+}
+
 struct TemporaryFile(PathBuf);
 
 impl Drop for TemporaryFile {
@@ -229,12 +288,23 @@ fn replace_file(
 }
 
 fn install(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
-    // Validate inputs and render the template before touching destinations.
-    let mut binary = File::open(&options.binary)?;
-    if !binary.metadata()?.is_file() {
-        return Err("--binary must name a regular file".into());
-    }
+    // Prepare and validate inputs before touching destinations. Keep the private
+    // root alive until copying finishes; its guard also cleans up on failure.
     let plan = plan(options)?;
+    let prepared = if options.binary.is_none() {
+        Some(prepare(&options.cargo_args)?)
+    } else {
+        None
+    };
+    let binary_path = options
+        .binary
+        .clone()
+        .unwrap_or_else(|| prepared.as_ref().unwrap().0.join("bin").join(BINARY_NAME));
+    let mut binary = File::open(&binary_path)
+        .map_err(|error| format!("cannot open daemon {}: {error}", binary_path.display()))?;
+    if !binary.metadata()?.is_file() {
+        return Err("daemon must be a regular file".into());
+    }
     let paths = [&plan.executable, &plan.descriptor, &plan.service];
     for path in paths {
         match fs::symlink_metadata(path) {
@@ -288,29 +358,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
 
-    // Standard-library-only temporary directory with automatic cleanup.
-    struct TestDirectory(PathBuf);
-    impl TestDirectory {
-        fn new() -> Self {
-            loop {
-                let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-                let path = env::temp_dir()
-                    .join(format!("logind-xtask-test-{}-{serial}", std::process::id()));
-                match fs::create_dir(&path) {
-                    Ok(()) => return Self(path),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => panic!("creating temporary directory: {error}"),
-                }
-            }
-        }
-    }
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
     }
@@ -318,7 +367,8 @@ mod tests {
         let binary = root.join("input-daemon");
         fs::write(&binary, b"example binary bytes").unwrap();
         Options {
-            binary,
+            binary: Some(binary),
+            cargo_args: Vec::new(),
             libexecdir: root.join("prefix/libexec"),
             datadir: root.join("prefix/share"),
             destdir,
@@ -330,6 +380,9 @@ mod tests {
 
     #[test]
     fn parses_defaults_equals_and_overrides() {
+        let prepared = parse(&args(&["install"]), None).unwrap().unwrap();
+        assert!(prepared.binary.is_none());
+        assert!(prepared.cargo_args.is_empty());
         let defaults = parse(&args(&["install", "--binary", "target/daemon"]), None)
             .unwrap()
             .unwrap();
@@ -357,7 +410,6 @@ mod tests {
     fn rejects_bad_arguments_and_relative_directories() {
         for values in [
             vec![],
-            vec!["install"],
             vec!["build"],
             vec!["install", "--binary"],
             vec!["install", "--binary=daemon", "--prefix=relative"],
@@ -370,6 +422,44 @@ mod tests {
             assert!(parse(&args(&values), None).is_err(), "accepted {values:?}");
         }
         assert!(parse(&args(&["--help"]), None).unwrap().is_none());
+    }
+
+    #[test]
+    fn preserves_cargo_arguments_after_separator() {
+        let mut forwarded = args(&[
+            "-j",
+            "2",
+            "-Fchosen",
+            "--color=never",
+            "--future-cargo-option",
+            "value with spaces",
+            "--path=/other",
+            "--root=/other",
+            "--bin=other",
+            "--prefix=/other",
+            "--binary=other",
+            "--",
+            "positional-argument",
+        ]);
+        forwarded.push(OsString::from_vec(b"non-utf8-\xff".to_vec()));
+        let mut arguments = args(&["install", "--prefix=/opt/test", "--"]);
+        arguments.extend(forwarded.clone());
+        let options = parse(&arguments, None).unwrap().unwrap();
+        assert_eq!(options.cargo_args, forwarded);
+        assert!(options.binary.is_none());
+        assert_eq!(options.libexecdir, Path::new("/opt/test/libexec"));
+        assert!(parse(&args(&["install", "--offline"]), None).is_err());
+    }
+
+    #[test]
+    fn prebuilt_binary_rejects_cargo_arguments() {
+        assert!(
+            parse(
+                &args(&["install", "--binary=daemon", "--", "--locked"]),
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -407,7 +497,7 @@ mod tests {
 
     #[test]
     fn installs_exactly_three_files_with_correct_modes_and_paths() {
-        let temp = TestDirectory::new();
+        let temp = TemporaryDirectory::new().unwrap();
         let options = fixture(&temp.0, None);
         install(&options).unwrap();
         let plan = plan(&options).unwrap();
@@ -438,7 +528,7 @@ mod tests {
 
     #[test]
     fn staging_never_appears_in_activation_path() {
-        let temp = TestDirectory::new();
+        let temp = TemporaryDirectory::new().unwrap();
         let mut options = fixture(&temp.0, Some(temp.0.join("staging")));
         options.libexecdir = "/usr/libexec".into();
         options.datadir = "/usr/share".into();
@@ -470,7 +560,7 @@ mod tests {
 
     #[test]
     fn replacement_does_not_follow_destination_symlink() {
-        let temp = TestDirectory::new();
+        let temp = TemporaryDirectory::new().unwrap();
         let options = fixture(&temp.0, None);
         install(&options).unwrap();
         let plan = plan(&options).unwrap();
@@ -490,12 +580,12 @@ mod tests {
 
     #[test]
     fn failed_preflight_does_not_create_destinations() {
-        let temp = TestDirectory::new();
+        let temp = TemporaryDirectory::new().unwrap();
         let mut options = fixture(&temp.0, None);
-        options.binary = temp.0.join("missing");
+        options.binary = Some(temp.0.join("missing"));
         assert!(install(&options).is_err());
         assert!(!temp.0.join("prefix").exists());
-        options.binary = temp.0.join("input-daemon");
+        options.binary = Some(temp.0.join("input-daemon"));
         options.libexecdir = temp.0.join("bad\npath");
         assert!(install(&options).is_err());
         assert!(!temp.0.join("prefix").exists());

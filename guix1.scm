@@ -461,15 +461,33 @@
   (build-system cargo-build-system)
   (arguments
    (list #:install-source? #f
+         #:modules '((guix build cargo-build-system)
+                     (guix build utils)
+                     (ice-9 textual-ports))
          #:cargo-test-flags ''("--workspace" "--all-targets")
          #:phases
          #~(modify-phases %standard-phases
-             (replace 'install
+             (add-after 'configure 'preserve-cargo-aliases
+               (lambda _
+                 (let ((port (open-file ".cargo/config" "a")))
+                   (display "\n" port)
+                   (display (call-with-input-file ".cargo/config.toml"
+                              get-string-all)
+                            port)
+                   (close-port port))))
+             (add-after 'install 'install-portal-files
                (lambda* (#:key outputs #:allow-other-keys)
-                 (invoke "cargo" "run" "--offline" "--package" "xtask" "--"
-                         "install"
-                         "--binary" "target/release/xdg-desktop-portal-logind"
-                         "--prefix" (assoc-ref outputs "out")))))))
+                 (let* ((out (assoc-ref outputs "out"))
+                        (binary (string-append out "/bin/xdg-desktop-portal-logind"))
+                        (rustflags (getenv "RUSTFLAGS")))
+                   ;; The alias selects the host target; clear Guix's cross
+                   ;; sysroot flags only for the installer, not the daemon.
+                   (setenv "RUSTFLAGS" #f)
+                   (invoke "cargo" "xtask" "install"
+                           "--binary" binary "--prefix" out)
+                   (setenv "RUSTFLAGS" rustflags)
+                   (delete-file binary)
+                   (rmdir (string-append out "/bin"))))))))
   (native-inputs (lookup-cargo-inputs 'xdg-desktop-portal-logind))
   (home-page #f)
   (synopsis "Portal backend for logind sleep and idle inhibition")

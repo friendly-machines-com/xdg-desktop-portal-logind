@@ -34,18 +34,12 @@ if [ "${1:-}" = --client-death ]; then
     client_example=client_death
     shift
 fi
-cargo build --locked --bin xdg-desktop-portal-logind --example portal --example client_death
-cargo build --locked --offline --package xtask
-# Honor a custom CARGO_TARGET_DIR; make paths absolute for D-Bus activation.
-target=${CARGO_TARGET_DIR:-target}
-case "$target" in /*) ;; *) target="$project/$target" ;; esac
-
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
 prefix="$tmp/prefix"
-"$target/debug/xtask" install --binary "$target/debug/xdg-desktop-portal-logind" --prefix "$prefix"
+cargo xtask install --prefix "$prefix" -- --locked --debug
 portals="$prefix/share/xdg-desktop-portal/portals"
 mkdir -p "$tmp/config/xdg-desktop-portal" "$tmp/cache" "$tmp/runtime"
 chmod 700 "$tmp/runtime"
@@ -57,7 +51,7 @@ cp "$portals/portals.conf" "$tmp/config/xdg-desktop-portal/portals.conf"
 printf '%s\n' 'Testing on a private session bus. Your desktop portal configuration is unchanged.' \
     'This test DOES acquire a real system logind/elogind inhibitor.'
 
-PORTAL_FRONTEND="$frontend" TEST_TMP="$tmp" TEST_CLIENT="$target/debug/examples/$client_example" \
+PORTAL_FRONTEND="$frontend" TEST_TMP="$tmp" TEST_CLIENT_EXAMPLE="$client_example" \
 XDG_DESKTOP_PORTAL_DIR="$portals" XDG_CONFIG_HOME="$tmp/config" \
 XDG_DATA_HOME="$prefix/share" XDG_CACHE_HOME="$tmp/cache" XDG_RUNTIME_DIR="$tmp/runtime" \
 XDG_CURRENT_DESKTOP=LogindTest \
@@ -69,7 +63,7 @@ dbus-run-session -- sh -c '
     trap '\''exit 130'\'' INT
     trap '\''exit 143'\'' TERM
     status=0
-    "$TEST_CLIENT" "$@" || status=$?
+    cargo run --locked --example "$TEST_CLIENT_EXAMPLE" -- "$@" || status=$?
     if [ "$status" -ne 0 ]; then
         printf "\nPortal frontend log:\n" >&2
         cat "$TEST_TMP/frontend.log" >&2

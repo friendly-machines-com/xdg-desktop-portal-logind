@@ -39,12 +39,28 @@ An (elogind/systemd-enabled) swayidle that initializes logind integration (for e
 
 ## Installation
 
-From the source checkout, first build the daemon, then install:
+From the checkout root, build and install the daemon (release by default):
 
 ```sh
-cargo build --release --locked
-cargo xtask install --binary target/release/xdg-desktop-portal-logind --prefix /usr/local
+cargo xtask install --prefix "$HOME/.local"
 ```
+
+The daemon is installed to `PREFIX/libexec/xdg-desktop-portal-logind`; the portal
+and D-Bus activation files go under `PREFIX/share`. The default prefix is `/usr/local`.
+
+For a debug build, pass `--debug` after `--`:
+
+```sh
+cargo xtask install --prefix "$HOME/.local" -- --debug
+```
+
+To stage a prebuilt daemon for packaging:
+
+```sh
+DESTDIR=/tmp/staging cargo xtask install --binary /path/to/prebuilt-daemon --prefix /usr
+```
+
+See `cargo xtask --help` for other options.
 
 In `~/.config/xdg-desktop-portal/portals.conf`, preserve existing backend preferences
 and add (or replace) this key under `[preferred]`:

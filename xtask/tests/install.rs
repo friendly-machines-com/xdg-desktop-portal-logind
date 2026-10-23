@@ -31,7 +31,7 @@ impl Directory {
 
 impl Drop for Directory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        fs::remove_dir_all(&self.0).expect("failed to remove temporary directory");
     }
 }
 
@@ -42,7 +42,8 @@ fn installer(binary: &Path, prefix: &Path) -> Command {
         .arg("--binary")
         .arg(binary)
         .arg("--prefix")
-        .arg(prefix);
+        .arg(prefix)
+        .env("CARGO", "/nonexistent/cargo-must-not-run");
     command
 }
 
@@ -110,6 +111,60 @@ fn unset_and_empty_destdir_install_directly() {
         );
         assert!(prefix.join("libexec/xdg-desktop-portal-logind").is_file());
     }
+}
+
+#[test]
+fn public_install_alias_builds_and_installs_without_artifact_paths() {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let directory = Directory::new();
+    let prefix = directory.0.join("prefix");
+    let output = Command::new(env!("CARGO"))
+        .current_dir(project)
+        .args(["xtask", "install", "--prefix"])
+        .arg(&prefix)
+        .env_remove("DESTDIR")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let daemon = fs::metadata(prefix.join("libexec/xdg-desktop-portal-logind")).unwrap();
+    assert!(daemon.is_file());
+    assert!(daemon.len() > 0);
+    assert_eq!(daemon.permissions().mode() & 0o777, 0o755);
+    assert_eq!(
+        fs::read(prefix.join("share/xdg-desktop-portal/portals/logind.portal")).unwrap(),
+        fs::read(project.join("data/logind.portal")).unwrap()
+    );
+    let service = fs::read_to_string(
+        prefix.join("share/dbus-1/services/org.freedesktop.impl.portal.desktop.logind.service"),
+    )
+    .unwrap();
+    assert!(service.contains(&format!(
+        "Exec=\"{}/libexec/xdg-desktop-portal-logind\"",
+        prefix.display()
+    )));
+    assert!(!prefix.join("bin").exists());
+}
+
+#[test]
+fn unavailable_cargo_fails_before_installation_and_cleans_up() {
+    let directory = Directory::new();
+    let prefix = directory.0.join("prefix");
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["install", "--prefix"])
+        .arg(&prefix)
+        .env("CARGO", directory.0.join("missing-cargo"))
+        .env("TMPDIR", &directory.0)
+        .env_remove("DESTDIR")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot start Cargo install"));
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
 }
 
 #[test]
