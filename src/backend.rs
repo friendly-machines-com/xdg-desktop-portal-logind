@@ -76,12 +76,47 @@ async fn authorize(connection: &Connection, owner: &str) -> fdo::Result<()> {
 #[derive(Default)]
 struct LockState {
     closed: bool,
-    fd: Option<OwnedFd>,
+    fds: Vec<OwnedFd>,
 }
 
 struct RequestState {
     owner: String,
     lock: Mutex<LockState>,
+}
+
+impl RequestState {
+    async fn close(&self) {
+        let mut lock = self.lock.lock().await;
+        lock.closed = true;
+        lock.fds.clear();
+    }
+
+    async fn acquire<F: Future<Output = fdo::Result<OwnedFd>>>(
+        &self,
+        specs: impl IntoIterator<Item = InhibitorSpec>,
+        mut inhibit: impl FnMut(InhibitorSpec) -> F,
+    ) -> fdo::Result<()> {
+        for spec in specs {
+            if self.lock.lock().await.closed {
+                break;
+            }
+            // Publish each FD before the next call so Close can release it
+            // even if the next reply never arrives. Never hold the lock over D-Bus.
+            let fd = match inhibit(spec).await {
+                Ok(fd) => fd,
+                Err(error) => {
+                    self.close().await;
+                    return Err(error);
+                }
+            };
+            let mut lock = self.lock.lock().await;
+            if lock.closed {
+                break; // Close raced with the reply; drop the late FD.
+            }
+            lock.fds.push(fd);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -98,11 +133,7 @@ impl Requests {
         request: &Arc<RequestState>,
     ) -> zbus::Result<()> {
         let mut entries = self.entries.lock().await;
-        {
-            let mut lock = request.lock.lock().await;
-            lock.closed = true;
-            lock.fd.take();
-        }
+        request.close().await;
         if entries
             .get(path)
             .is_some_and(|entry| Arc::ptr_eq(entry, request))
@@ -251,32 +282,29 @@ impl Inhibit {
             } else {
                 app_id
             };
-            let fd = manager
-                .inhibit(spec.what, who, reason, spec.mode)
+            let manager = &manager;
+            let owner = owner.as_str();
+            request
+                .acquire([spec], |spec| async move {
+                    let fd = manager
+                        .inhibit(spec.what, who, reason, spec.mode)
+                        .await
+                        .map_err(failed)?;
+                    // Do not retain a newly acquired lock after frontend name loss.
+                    authorize(connection, owner).await?;
+                    Ok(fd)
+                })
                 .await
-                .map_err(failed)?;
-            // Do not retain a newly acquired lock after frontend name loss.
-            authorize(connection, &owner).await?;
-            Ok::<_, fdo::Error>(fd)
         }
         .await;
 
-        match acquired {
-            Ok(fd) => {
-                let mut lock = request.lock.lock().await;
-                if !lock.closed {
-                    lock.fd = Some(fd);
-                }
-                // If Close arrived during acquisition, fd drops here instead.
-                Ok(())
+        if let Err(error) = acquired {
+            if let Err(cleanup) = self.requests.remove(server, &handle, &request).await {
+                eprintln!("Failed to clean up request {handle}: {cleanup}");
             }
-            Err(error) => {
-                if let Err(cleanup) = self.requests.remove(server, &handle, &request).await {
-                    eprintln!("Failed to clean up request {handle}: {cleanup}");
-                }
-                Err(error)
-            }
+            return Err(error);
         }
+        Ok(())
     }
 
     // Session monitoring is a different capability from inhibition. Report
@@ -369,6 +397,100 @@ pub async fn serve(session: Connection, system: Connection) -> zbus::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        future::ready,
+        io::{ErrorKind, Read},
+        os::{fd::OwnedFd as StdOwnedFd, unix::net::UnixStream},
+    };
+
+    fn request() -> RequestState {
+        RequestState {
+            owner: "test".into(),
+            lock: Mutex::new(LockState::default()),
+        }
+    }
+
+    // Exercise two acquisitions without splitting the public sleep:idle mapping.
+    fn specs() -> [InhibitorSpec; 2] {
+        [inhibitor_spec(4).unwrap(), inhibitor_spec(8).unwrap()]
+    }
+
+    fn inhibitor(peers: &mut Vec<UnixStream>) -> OwnedFd {
+        let (fd, peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        peers.push(peer);
+        StdOwnedFd::from(fd).into()
+    }
+
+    fn released(mut peer: &UnixStream) -> bool {
+        match peer.read(&mut [0]) {
+            Ok(0) => true,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            result => panic!("unexpected inhibitor peer read: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn close_releases_all_descriptors() {
+        futures_lite::future::block_on(async {
+            let request = request();
+            let mut peers = Vec::new();
+            request
+                .acquire(specs(), |_| ready(Ok(inhibitor(&mut peers))))
+                .await
+                .unwrap();
+            assert_eq!(peers.len(), 2);
+            assert!(!peers.iter().any(released));
+            request.close().await;
+            assert!(peers.iter().all(released));
+        });
+    }
+
+    #[test]
+    fn second_failure_rolls_back_first_descriptor() {
+        futures_lite::future::block_on(async {
+            let request = request();
+            let mut peers = Vec::new();
+            let result = request
+                .acquire(specs(), |spec| {
+                    if spec.what == "idle" {
+                        assert!(!released(&peers[0]));
+                        return ready(Err(fdo::Error::AccessDenied("test denial".into())));
+                    }
+                    ready(Ok(inhibitor(&mut peers)))
+                })
+                .await;
+            assert!(matches!(result, Err(fdo::Error::AccessDenied(_))));
+            assert_eq!(peers.len(), 1);
+            assert!(released(&peers[0]));
+        });
+    }
+
+    #[test]
+    fn close_during_second_call_releases_first_and_discards_late_reply() {
+        futures_lite::future::block_on(async {
+            let request = request();
+            let mut peers = Vec::new();
+            let mut replies = [inhibitor(&mut peers), inhibitor(&mut peers)].into_iter();
+            let first = &peers[0];
+            let request = &request;
+            request
+                .acquire(specs(), |spec| {
+                    let fd = replies.next().unwrap();
+                    async move {
+                        if spec.what == "idle" {
+                            assert!(!released(first));
+                            request.close().await;
+                            assert!(released(first));
+                        }
+                        Ok(fd)
+                    }
+                })
+                .await
+                .unwrap();
+            assert!(peers.iter().all(released));
+        });
+    }
 
     #[test]
     fn maps_supported_flags() {
