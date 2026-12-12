@@ -1,41 +1,64 @@
 # xdg-desktop-portal-logind
 
-A standalone `org.freedesktop.impl.portal.Inhibit` backend to forward sleep inhibition to systemd-logind
-and elogind.
+A standalone `org.freedesktop.impl.portal.Inhibit` backend for systemd-logind
+and elogind. Applications use the public [XDG Inhibit portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Inhibit.html).
+Only the portal frontend calls this backend. Sandboxed applications do not need
+direct access to logind on the system bus.
 
-| Application request | Result |
-|---|---|
-| Inhibit Suspend | Acquires a logind sleep/block lock |
-| Inhibit Idle | Acquires an idle/block lock; your configured swayidle suppresses its timeouts |
-| Inhibit Suspend & Idle | Acquires both |
-| Inhibit Logout or User Switching | Fails |
-| Inhibit Idle combined with Logout, for example | Entire request fails, including the idle portion |
-| Create a session monitor | Fails; no monitoring session is created |
-| Receive screensaver/session-ending notifications | Unavailable through this backend |
+Use this backend on desktops such as sway or niri when you want logind to handle
+inhibition. If your desktop already provides session management and inhibition
+(for example, GNOME), prefer its native integration.
 
-No `org.freedesktop.ScreenSaver`.
+## Supported requests
 
-We provide none of these (CreateMonitor is a stub):
+| XDG flag | Value | logind `what` | logind `mode` |
+|---|---:|---|---|
+| Logout | 1 | `shutdown` | `block-weak` |
+| User Switch | 2 | Unsupported | — |
+| Suspend | 4 | `sleep` | `block` |
+| Idle | 8 | `idle` | `block` |
 
-- Monitoring session objects.
-- Screensaver-active notifications.
-- Session-state notifications: Running, Query End, Ending.
-- Session-end acknowledgement handling through QueryEndResponse.
-- Monitoring-session closure/lifecycle handling.
+Combine flags with bitwise OR. Suspend and Idle together use one `sleep:idle`
+lock in `block` mode. Logout always uses a separate weak lock. For example,
+flags `13` request both `shutdown` in `block-weak` mode and `sleep:idle` in
+`block` mode.
 
-Monitoring simply fails.
+The backend rejects an empty mask, unknown bits, or any request containing
+User Switch. If logind denies a lock or does not support its mode, the backend
+releases any locks already acquired for that request and reports failure.
+It never substitutes a strong shutdown lock for a weak one.
 
-## When use xdg-desktop-portal-logind
+## What Logout protects
 
-There are other implementations of this.  For example, on GNOME, GNOME already does all of this.  In such a case you don't need this project.
+**Logout signals an objection to system shutdown or reboot. It does not
+prevent a compositor from ending the desktop session.** A privileged caller
+or the user who owns the weak lock can override it. An automatic updater
+running as root may therefore reboot while the lock is held.
 
-There is also a project "xdg-desktop-portal-gtk".  That forwards Idle-only requests to org.freedesktop.ScreenSaver.  It rejects Suspend and combined Suspend&Idle requests. For example, Niri implements org.freedesktop.ScreenSaver.Inhibit and UnInhibit.
+The backend does not queue or retry a reboot. Releasing a lock does not
+resume a rejected reboot. To reboot after an application finishes, the reboot
+scheduler must check for weak `shutdown` locks, keep the request pending and
+retry when the locks disappear. The scheduler sets the maximum postponement.
 
-So if you use sway or niri or any other compositor *and* you and need system suspend support from within a container, you need this and not `xdg-desktop-portal-gtk`.  We recommend also using swayidle (see below).
+Applications should request inhibition before starting work, wait for a
+successful `Request.Response`, then call `Request.Close` after saving their
+state. Closing the request or disconnecting the application releases all its
+locks for that request. Save work incrementally in case shutdown proceeds anyway.
 
-## Integration
+## Compatibility and limitations
 
-An (elogind/systemd-enabled) swayidle that initializes logind integration (for example, via `before-sleep`, `lock`, or `idlehint`) suppresses its idle timeouts as well while a system idle inhibitor is held.
+- Logout requires `block-weak`, introduced in systemd 257. With older systemd
+  releases or elogind, support depends on the installed implementation.
+  If `block-weak` is unavailable, requests containing Logout fail. Suspend and
+  Idle still work independently.
+- Idle affects programs that honor logind idle inhibitors. For example, swayidle
+  suppresses its idle timeouts when built with systemd or elogind support and
+  configured to initialize logind integration via `before-sleep`, `lock` or
+  `idlehint`. This backend does not implement `org.freedesktop.ScreenSaver`.
+- This backend is not a session manager. `CreateMonitor` and `QueryEndResponse`
+  return `NotSupported`. It sends no screensaver notifications or session state
+  changes (`Running`, `Query End`, `Ending`). Do not wait for a logout query
+  before acquiring an inhibitor.
 
 ## Installation
 
@@ -69,4 +92,28 @@ and add (or replace) this key under `[preferred]`:
 [preferred]
 # Keep existing default= and other interface preferences here.
 org.freedesktop.impl.portal.Inhibit=logind
+```
+
+## Checking inhibition
+
+These examples start a private session bus and a real portal frontend. They
+acquire **real system inhibitors** but do not initiate shutdown or suspend.
+
+```sh
+sh scripts/test-portal.sh logout 30
+sh scripts/test-portal.sh logout:sleep:idle 30
+sh scripts/test-portal.sh --client-death logout:idle
+```
+
+While the second example runs, use `systemd-inhibit --list` or
+`elogind-inhibit --list` in another terminal. Look for two entries from the
+backend: `shutdown` / `block-weak` and `sleep:idle` / `block`. The client-death
+example kills only the test client and checks that all its locks disappear
+while the frontend and backend stay running.
+
+To test against **mock logind** instead, run the private-bus integration tests.
+They require `dbus-daemon`, `dbus-run-session` and `xdg-desktop-portal`.
+
+```sh
+cargo test --locked --test portal -- --ignored
 ```
