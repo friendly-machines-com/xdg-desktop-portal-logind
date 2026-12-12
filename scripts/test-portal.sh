@@ -33,6 +33,8 @@ client_example=portal
 if [ "${1:-}" = --client-death ]; then
     client_example=client_death
     shift
+    # client_death starts the sibling portal executable directly.
+    cargo build --locked --example portal
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' 0

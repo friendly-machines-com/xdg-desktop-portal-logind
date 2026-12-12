@@ -1,5 +1,7 @@
 //! Application-side test of the public portal API, including Response and Close.
 
+mod common;
+
 use std::{collections::HashMap, env, error::Error, process::ExitCode, time::Duration};
 
 use futures_lite::StreamExt;
@@ -12,10 +14,12 @@ const FRONTEND: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP: &str = "/org/freedesktop/portal/desktop";
 const HELP: &str = "Public portal Inhibit client example.
 
-Usage: cargo run --example portal -- [idle|sleep|sleep:idle] [SECONDS]
+Usage: cargo run --example portal -- [TYPES] [SECONDS]
 
+Combine logout, sleep and idle with colons, e.g. logout:sleep:idle.
+Logout requires logind support for shutdown/block-weak.
 Defaults: idle for 45 seconds. Waits for a successful Request.Response,
-then holds the request and closes it. Does not request suspend.
+then holds the request and closes it. Does not request suspend or shutdown.
 Run only after selecting the logind backend, or via scripts/test-portal.sh.";
 
 type Results = HashMap<String, OwnedValue>;
@@ -27,12 +31,7 @@ fn parse_args(args: &[String]) -> Result<Option<(u32, Duration)>, String> {
     if args.len() > 2 {
         return Err("expected at most an inhibitor type and duration".into());
     }
-    let flags = match args.first().map(String::as_str).unwrap_or("idle") {
-        "idle" => 8,
-        "sleep" => 4,
-        "sleep:idle" | "idle:sleep" => 12,
-        other => return Err(format!("unsupported inhibitor type: {other}")),
-    };
+    let flags = common::portal_flags(args.first().map(String::as_str).unwrap_or("idle"))?;
     let seconds = match args.get(1) {
         Some(value) => value
             .parse::<u64>()
@@ -168,7 +167,17 @@ mod tests {
     #[test]
     fn defaults_and_supported_flags() {
         assert_eq!(parse_args(&[]).unwrap(), Some((8, Duration::from_secs(45))));
-        for (what, flags) in [("idle", 8), ("sleep", 4), ("sleep:idle", 12)] {
+        for (what, flags) in [
+            ("idle", 8),
+            ("sleep", 4),
+            ("sleep:idle", 12),
+            ("idle:sleep", 12),
+            ("logout", 1),
+            ("logout:sleep", 5),
+            ("logout:idle", 9),
+            ("logout:sleep:idle", 13),
+            ("idle:logout:sleep", 13),
+        ] {
             assert_eq!(
                 parse_args(&[what.into(), "1".into()]).unwrap(),
                 Some((flags, Duration::from_secs(1)))
@@ -179,7 +188,19 @@ mod tests {
     #[test]
     fn help_and_invalid_arguments() {
         assert_eq!(parse_args(&["--help".into()]).unwrap(), None);
-        assert!(parse_args(&["shutdown".into()]).is_err());
+        for invalid in [
+            "",
+            "shutdown",
+            "logout:",
+            "logout:logout",
+            "sleep:switch",
+            "idle::sleep",
+        ] {
+            assert!(
+                parse_args(&[invalid.into()]).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
         assert!(parse_args(&["idle".into(), "-1".into()]).is_err());
     }
 }

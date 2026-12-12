@@ -1,5 +1,8 @@
 //! Kill only the application client, and verify release without service shutdown.
 
+mod common;
+
+use common::{IDLE, LOGOUT, SLEEP};
 use std::{
     env,
     error::Error,
@@ -30,7 +33,22 @@ async fn owners(bus: &fdo::DBusProxy<'_>) -> Result<(String, String), Box<dyn Er
     ))
 }
 
+fn expected_locks(flags: u32) -> Vec<(&'static str, &'static str)> {
+    let mut locks = Vec::new();
+    if flags & LOGOUT != 0 {
+        locks.push(("shutdown", "block-weak"));
+    }
+    match flags & (SLEEP | IDLE) {
+        0 => (),
+        SLEEP => locks.push(("sleep", "block")),
+        IDLE => locks.push(("idle", "block")),
+        _ => locks.push(("sleep:idle", "block")),
+    }
+    locks
+}
+
 async fn verify(what: &str) -> Result<(), Box<dyn Error>> {
+    let mut expected = expected_locks(common::portal_flags(what)?);
     let session = Connection::session().await?;
     let system = Connection::system().await?;
     let manager = LoginManagerProxy::new(&system).await?;
@@ -76,13 +94,17 @@ async fn verify(what: &str) -> Result<(), Box<dyn Error>> {
         .get_connection_unix_process_id(before.1.as_str().try_into()?)
         .await?;
     let locks = manager.list_inhibitors().await?;
-    let active: Vec<_> = locks
+    let mut active: Vec<_> = locks
         .iter()
         .filter(|entry| entry.5 == backend_pid)
+        .map(|entry| (entry.0.as_str(), entry.3.as_str()))
         .collect();
-    if active.len() != 1 || active[0].3 != "block" || active[0].0 != what {
+    // ListInhibitors does not guarantee acquisition order. Keep duplicates visible.
+    active.sort_unstable();
+    expected.sort_unstable();
+    if active != expected {
         return Err(format!(
-            "expected one {what}/block inhibitor from backend PID {backend_pid}, got {active:?}"
+            "expected {expected:?} from backend PID {backend_pid}, got {active:?}"
         )
         .into());
     }
@@ -90,7 +112,7 @@ async fn verify(what: &str) -> Result<(), Box<dyn Error>> {
         return Err("client exited before it could be killed".into());
     }
     println!(
-        "Verified active inhibitor. Frontend={}, backend={} (PID {backend_pid}).",
+        "Verified {active:?}. Frontend={}, backend={} (PID {backend_pid}).",
         before.0, before.1
     );
     println!("Sending SIGKILL to client PID {} only.", client.0.id());
@@ -123,12 +145,14 @@ async fn verify(what: &str) -> Result<(), Box<dyn Error>> {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
+    const USAGE: &str = "usage: client_death [TYPES]\nCombine logout, sleep and idle with colons, e.g. logout:sleep:idle.";
     if args.len() > 1 {
-        return Err("usage: client_death [idle|sleep|sleep:idle]".into());
+        return Err(USAGE.into());
     }
     let what = args.first().map(String::as_str).unwrap_or("idle");
-    if !matches!(what, "idle" | "sleep" | "sleep:idle") {
-        return Err("usage: client_death [idle|sleep|sleep:idle]".into());
+    if matches!(what, "--help" | "-h") {
+        println!("{USAGE}");
+        return Ok(());
     }
     futures_lite::future::block_on(verify(what))
 }

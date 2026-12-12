@@ -357,22 +357,42 @@ impl Drop for FrontendProcess {
     }
 }
 
+type Lock = (&'static str, &'static str);
+const LOGOUT: Lock = ("shutdown", "block-weak");
+const SLEEP: Lock = ("sleep", "block");
+const IDLE: Lock = ("idle", "block");
+const BOTH: Lock = ("sleep:idle", "block");
+const PORTAL_CASES: &[(&str, &[Lock])] = &[
+    ("idle", &[IDLE]),
+    ("sleep", &[SLEEP]),
+    ("sleep:idle", &[BOTH]),
+    ("logout", &[LOGOUT]),
+    ("logout:sleep", &[LOGOUT, SLEEP]),
+    ("logout:idle", &[LOGOUT, IDLE]),
+    ("logout:sleep:idle", &[LOGOUT, BOTH]),
+];
+
 #[test]
 #[ignore = "requires dbus-daemon and real xdg-desktop-portal; still uses mock logind"]
 fn real_frontend_on_private_bus() {
-    exercise_runner(&["idle", "0"], "Request.Close acknowledged");
+    for &(types, locks) in PORTAL_CASES {
+        exercise_runner(&[types, "0"], "Request.Close acknowledged", locks);
+    }
 }
 
 #[test]
 #[ignore = "requires dbus-daemon and real xdg-desktop-portal; still uses mock logind"]
 fn client_death_keeps_frontend_and_backend_alive() {
-    exercise_runner(
-        &["--client-death", "idle"],
-        "PASS: client death released inhibitor; frontend and backend owners unchanged.",
-    );
+    for &(types, locks) in PORTAL_CASES {
+        exercise_runner(
+            &["--client-death", types],
+            "PASS: client death released inhibitor; frontend and backend owners unchanged.",
+            locks,
+        );
+    }
 }
 
-fn exercise_runner(arguments: &[&str], expected_output: &str) {
+fn exercise_runner(arguments: &[&str], expected_output: &str, expected_locks: &[Lock]) {
     let bus = PrivateBus::start();
     // Exercise actual D-Bus activation of the installed executable, including
     // both key-file and argv escaping.
@@ -439,8 +459,15 @@ fn exercise_runner(arguments: &[&str], expected_output: &str) {
             stdout.contains(expected_output),
             "unexpected output: {stdout}"
         );
-        assert_eq!(state.calls.lock().unwrap().len(), 1);
-        wait_until(|| released(&state, 0)).await;
+        {
+            let calls = state.calls.lock().unwrap();
+            let actual: Vec<_> = calls
+                .iter()
+                .map(|call| (call.what.as_str(), call.mode.as_str()))
+                .collect();
+            assert_eq!(actual, expected_locks, "runner arguments: {arguments:?}");
+        }
+        wait_until(|| (0..expected_locks.len()).all(|i| released(&state, i))).await;
     });
 }
 
