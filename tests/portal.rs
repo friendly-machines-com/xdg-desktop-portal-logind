@@ -91,7 +91,10 @@ impl MockLogind {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<OwnedFd> {
-        if why == "deny" {
+        if why == "legacy" && mode == "block-weak" {
+            return Err(fdo::Error::InvalidArgs("unknown mode".into()));
+        }
+        if why == "deny" || (why == "deny second" && what == "idle") {
             return Err(fdo::Error::AccessDenied("test denial".into()));
         }
         let gate = self.0.gate.lock().unwrap().clone();
@@ -240,7 +243,9 @@ async fn exercise_service(bus: &PrivateBus) {
     let second = "/org/freedesktop/portal/desktop/request/test/two";
     let stranger = bus.connect().await;
     assert!(inhibit(&stranger, path, 8, "idle").await.is_err());
-    assert!(inhibit(&frontend, path, 1, "logout").await.is_err());
+    assert!(inhibit(&frontend, path, 3, "user switch").await.is_err());
+    // Older logind must not trigger a retry with a strong shutdown lock.
+    assert!(inhibit(&frontend, path, 5, "legacy").await.is_err());
     assert!(inhibit(&frontend, path, 0, "empty").await.is_err());
     assert!(inhibit(&frontend, path, 16, "unknown").await.is_err());
     assert!(
@@ -309,11 +314,33 @@ async fn exercise_service(bus: &PrivateBus) {
         .await
         .unwrap();
 
+    // A failed second lock releases shutdown and frees the same request path.
+    assert!(inhibit(&frontend, path, 9, "deny second").await.is_err());
+    wait_until(|| released(&state, 4)).await;
+    inhibit(&frontend, path, 1, "logout").await.unwrap();
+    inhibit(&frontend, second, 13, "all").await.unwrap();
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), 8);
+        for call in &calls[4..7] {
+            assert_eq!(call.what, "shutdown");
+            assert_eq!(call.mode, "block-weak");
+        }
+        assert_eq!(calls[7].what, "sleep:idle");
+        assert_eq!(calls[7].mode, "block");
+        assert!(calls[5..].iter().all(|call| !peer_closed(&call.peer)));
+    }
+    close(&frontend, second).await.unwrap();
+    wait_until(|| released(&state, 6) && released(&state, 7)).await;
+    assert!(!released(&state, 5));
+    close(&frontend, path).await.unwrap();
+    wait_until(|| released(&state, 5)).await;
+
     // A new frontend connection disappearing also releases its requests.
     drop(observer);
-    inhibit(&frontend, path, 8, "disconnect").await.unwrap();
+    inhibit(&frontend, path, 5, "disconnect").await.unwrap();
     frontend.close().await.unwrap();
-    wait_until(|| released(&state, 4)).await;
+    wait_until(|| released(&state, 8) && released(&state, 9)).await;
 
     // logind loss terminates the backend instead of retaining invalid locks.
     mock.release_name("org.freedesktop.login1").await.unwrap();

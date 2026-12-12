@@ -19,17 +19,41 @@ const REQUEST_PREFIX: &str = "/org/freedesktop/portal/desktop/request/";
 
 type Options = HashMap<String, OwnedValue>;
 
+#[derive(Clone, Copy)]
 struct InhibitorSpec {
     what: &'static str,
     mode: &'static str,
 }
 
 /// Strict mapping: never silently discard unsupported inhibition flags.
-fn inhibitor_spec(flags: u32) -> fdo::Result<InhibitorSpec> {
-    let what = match flags {
-        4 => Ok("sleep"),
-        8 => Ok("idle"),
-        12 => Ok("sleep:idle"),
+fn inhibitor_specs(flags: u32) -> fdo::Result<&'static [InhibitorSpec]> {
+    // Logout is advisory. Never strengthen it to block, even when combined
+    // with sleep or idle, or when logind does not support block-weak.
+    const LOGOUT: InhibitorSpec = InhibitorSpec {
+        what: "shutdown",
+        mode: "block-weak",
+    };
+    const SLEEP: InhibitorSpec = InhibitorSpec {
+        what: "sleep",
+        mode: "block",
+    };
+    const IDLE: InhibitorSpec = InhibitorSpec {
+        what: "idle",
+        mode: "block",
+    };
+    const SLEEP_IDLE: InhibitorSpec = InhibitorSpec {
+        what: "sleep:idle",
+        mode: "block",
+    };
+
+    match flags {
+        1 => Ok(&[LOGOUT]),
+        4 => Ok(&[SLEEP]),
+        5 => Ok(&[LOGOUT, SLEEP]),
+        8 => Ok(&[IDLE]),
+        9 => Ok(&[LOGOUT, IDLE]),
+        12 => Ok(&[SLEEP_IDLE]),
+        13 => Ok(&[LOGOUT, SLEEP_IDLE]),
         0 => Err(fdo::Error::InvalidArgs(
             "at least one flag is required".into(),
         )),
@@ -37,13 +61,9 @@ fn inhibitor_spec(flags: u32) -> fdo::Result<InhibitorSpec> {
             Err(fdo::Error::InvalidArgs("unknown inhibition flags".into()))
         }
         _ => Err(fdo::Error::NotSupported(
-            "logout and user-switch inhibition are not supported".into(),
+            "user-switch inhibition is not supported".into(),
         )),
-    }?;
-    Ok(InhibitorSpec {
-        what,
-        mode: "block",
-    })
+    }
 }
 
 fn failed(error: impl std::fmt::Display) -> fdo::Error {
@@ -93,10 +113,10 @@ impl RequestState {
 
     async fn acquire<F: Future<Output = fdo::Result<OwnedFd>>>(
         &self,
-        specs: impl IntoIterator<Item = InhibitorSpec>,
+        specs: &[InhibitorSpec],
         mut inhibit: impl FnMut(InhibitorSpec) -> F,
     ) -> fdo::Result<()> {
-        for spec in specs {
+        for &spec in specs {
             if self.lock.lock().await.closed {
                 break;
             }
@@ -226,7 +246,7 @@ impl Inhibit {
     ) -> fdo::Result<()> {
         let owner = sender(&header)?;
         authorize(connection, &owner).await?;
-        let spec = inhibitor_spec(flags)?;
+        let specs = inhibitor_specs(flags)?;
         if !handle.as_str().starts_with(REQUEST_PREFIX) {
             return Err(fdo::Error::InvalidArgs("invalid request path".into()));
         }
@@ -285,7 +305,7 @@ impl Inhibit {
             let manager = &manager;
             let owner = owner.as_str();
             request
-                .acquire([spec], |spec| async move {
+                .acquire(specs, |spec| async move {
                     let fd = manager
                         .inhibit(spec.what, who, reason, spec.mode)
                         .await
@@ -410,9 +430,8 @@ mod tests {
         }
     }
 
-    // Exercise two acquisitions without splitting the public sleep:idle mapping.
-    fn specs() -> [InhibitorSpec; 2] {
-        [inhibitor_spec(4).unwrap(), inhibitor_spec(8).unwrap()]
+    fn logout_and_idle() -> &'static [InhibitorSpec] {
+        inhibitor_specs(9).unwrap()
     }
 
     fn inhibitor(peers: &mut Vec<UnixStream>) -> OwnedFd {
@@ -436,7 +455,7 @@ mod tests {
             let request = request();
             let mut peers = Vec::new();
             request
-                .acquire(specs(), |_| ready(Ok(inhibitor(&mut peers))))
+                .acquire(logout_and_idle(), |_| ready(Ok(inhibitor(&mut peers))))
                 .await
                 .unwrap();
             assert_eq!(peers.len(), 2);
@@ -452,7 +471,7 @@ mod tests {
             let request = request();
             let mut peers = Vec::new();
             let result = request
-                .acquire(specs(), |spec| {
+                .acquire(logout_and_idle(), |spec| {
                     if spec.what == "idle" {
                         assert!(!released(&peers[0]));
                         return ready(Err(fdo::Error::AccessDenied("test denial".into())));
@@ -475,7 +494,7 @@ mod tests {
             let first = &peers[0];
             let request = &request;
             request
-                .acquire(specs(), |spec| {
+                .acquire(logout_and_idle(), |spec| {
                     let fd = replies.next().unwrap();
                     async move {
                         if spec.what == "idle" {
@@ -494,17 +513,41 @@ mod tests {
 
     #[test]
     fn maps_supported_flags() {
-        for (flags, what) in [(4, "sleep"), (8, "idle"), (12, "sleep:idle")] {
-            let spec = inhibitor_spec(flags).unwrap();
-            assert_eq!(spec.what, what);
-            assert_eq!(spec.mode, "block");
+        let logout = ("shutdown", "block-weak");
+        let sleep = ("sleep", "block");
+        let idle = ("idle", "block");
+        let both = ("sleep:idle", "block");
+        for (flags, expected) in [
+            (1, vec![logout]),
+            (4, vec![sleep]),
+            (5, vec![logout, sleep]),
+            (8, vec![idle]),
+            (9, vec![logout, idle]),
+            (12, vec![both]),
+            (13, vec![logout, both]),
+        ] {
+            let actual: Vec<_> = inhibitor_specs(flags)
+                .unwrap()
+                .iter()
+                .map(|spec| (spec.what, spec.mode))
+                .collect();
+            assert_eq!(actual, expected, "flags {flags}");
         }
     }
 
     #[test]
     fn rejects_empty_unknown_and_unsupported_flags() {
-        for flags in [0, 1, 2, 3, 5, 9, 15, 16, u32::MAX] {
-            assert!(inhibitor_spec(flags).is_err(), "accepted flags {flags}");
+        for flags in [0, 16, 17, u32::MAX] {
+            assert!(matches!(
+                inhibitor_specs(flags),
+                Err(fdo::Error::InvalidArgs(_))
+            ));
+        }
+        for flags in [2, 3, 6, 7, 10, 11, 14, 15] {
+            assert!(matches!(
+                inhibitor_specs(flags),
+                Err(fdo::Error::NotSupported(_))
+            ));
         }
     }
 }
