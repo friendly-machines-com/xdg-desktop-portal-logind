@@ -19,9 +19,14 @@ const REQUEST_PREFIX: &str = "/org/freedesktop/portal/desktop/request/";
 
 type Options = HashMap<String, OwnedValue>;
 
+struct InhibitorSpec {
+    what: &'static str,
+    mode: &'static str,
+}
+
 /// Strict mapping: never silently discard unsupported inhibition flags.
-fn inhibitor_types(flags: u32) -> fdo::Result<&'static str> {
-    match flags {
+fn inhibitor_spec(flags: u32) -> fdo::Result<InhibitorSpec> {
+    let what = match flags {
         4 => Ok("sleep"),
         8 => Ok("idle"),
         12 => Ok("sleep:idle"),
@@ -34,7 +39,11 @@ fn inhibitor_types(flags: u32) -> fdo::Result<&'static str> {
         _ => Err(fdo::Error::NotSupported(
             "logout and user-switch inhibition are not supported".into(),
         )),
-    }
+    }?;
+    Ok(InhibitorSpec {
+        what,
+        mode: "block",
+    })
 }
 
 fn failed(error: impl std::fmt::Display) -> fdo::Error {
@@ -186,7 +195,7 @@ impl Inhibit {
     ) -> fdo::Result<()> {
         let owner = sender(&header)?;
         authorize(connection, &owner).await?;
-        let what = inhibitor_types(flags)?;
+        let spec = inhibitor_spec(flags)?;
         if !handle.as_str().starts_with(REQUEST_PREFIX) {
             return Err(fdo::Error::InvalidArgs("invalid request path".into()));
         }
@@ -243,7 +252,7 @@ impl Inhibit {
                 app_id
             };
             let fd = manager
-                .inhibit(what, who, reason, "block")
+                .inhibit(spec.what, who, reason, spec.mode)
                 .await
                 .map_err(failed)?;
             // Do not retain a newly acquired lock after frontend name loss.
@@ -363,15 +372,17 @@ mod tests {
 
     #[test]
     fn maps_supported_flags() {
-        assert_eq!(inhibitor_types(4).unwrap(), "sleep");
-        assert_eq!(inhibitor_types(8).unwrap(), "idle");
-        assert_eq!(inhibitor_types(12).unwrap(), "sleep:idle");
+        for (flags, what) in [(4, "sleep"), (8, "idle"), (12, "sleep:idle")] {
+            let spec = inhibitor_spec(flags).unwrap();
+            assert_eq!(spec.what, what);
+            assert_eq!(spec.mode, "block");
+        }
     }
 
     #[test]
     fn rejects_empty_unknown_and_unsupported_flags() {
         for flags in [0, 1, 2, 3, 5, 9, 15, 16, u32::MAX] {
-            assert!(inhibitor_types(flags).is_err(), "accepted flags {flags}");
+            assert!(inhibitor_spec(flags).is_err(), "accepted flags {flags}");
         }
     }
 }
